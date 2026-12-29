@@ -16,7 +16,10 @@ from src.application.upload_service import UploadProcessingService
 from src.domain.entities import AccessContext, Segment
 from src.features.ingestion.excel import ImportValidationError
 from src.features.ingestion.source_catalog import UPLOAD_SOURCES
-from src.infrastructure.database import database_backend, database_is_persistent, persistence_diagnostics
+from src.infrastructure.database import (
+    database_backend, database_is_persistent, persistence_diagnostics,
+    database_health_check, pool_statistics,
+)
 from src.infrastructure.repositories import IndicatorRepository, UploadRepository, UserRepository
 from src.integrations.m365_etit import EtitM365Pilot
 from src.ui.admin.certified_analysts import render_certified_analysts
@@ -370,6 +373,7 @@ class AdminShell:
         c2.metric("Já acessaram", accessed_count)
         c3.metric("Nunca acessaram", never_accessed)
         c4.metric("Indicadores sem dados", indicators_without_data)
+        self._render_database_health()
         st.markdown("### Gerenciamento de acesso")
         with st.container(border=True):
             accounts = self.users.list_manageable_accounts()
@@ -515,6 +519,38 @@ class AdminShell:
             )
         else:
             st.caption("Nenhum upload registrado no contexto selecionado.")
+
+    @staticmethod
+    def _render_database_health() -> None:
+        """Read-only administrator diagnostics. No DSN or password shown."""
+        st.markdown("### Saúde do PostgreSQL")
+        probe = database_health_check()
+        stats = pool_statistics()
+        status = probe.get("status")
+        if status == "online":
+            st.success("Banco PostgreSQL: conexão validada.")
+        else:
+            st.error(
+                "Banco PostgreSQL: conexão indisponível. Verifique o estado "
+                "do projeto Supabase e o diagnóstico do pool na VPS."
+            )
+        used = max(
+            0, stats.get("pool_size", 0) - stats.get("pool_available", 0)
+        )
+        metrics = st.columns(4)
+        metrics[0].metric("Conexões em uso", used)
+        metrics[1].metric("Conexões disponíveis", stats.get("pool_available", 0))
+        metrics[2].metric("Na fila agora", stats.get("requests_waiting", 0))
+        metrics[3].metric(
+            "Falhas acumuladas desde início",
+            stats.get("requests_errors", 0)
+            + stats.get("connections_errors", 0),
+        )
+        st.caption(
+            "Estatísticas do pool da instância atual do portal. "
+            "Em servidores com múltiplos processos, não representam "
+            "a soma de todas as conexões ao banco. Nenhuma credencial é exibida."
+        )
 
     def _render_uploads(self, ctx: AccessContext) -> None:
         st.markdown("#### Atualização das 7 fontes oficiais")

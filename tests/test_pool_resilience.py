@@ -95,7 +95,10 @@ class PoolResilienceTest(unittest.TestCase):
 
     def test_safe_statistics_do_not_create_a_new_pool(self):
         pool = FakePool()
-        with patch.object(database, "_postgres_pool", return_value=pool) as factory:
+        with (
+            patch.object(database, "using_postgres", return_value=True),
+            patch.object(database, "_postgres_pool", return_value=pool) as factory,
+        ):
             data = database.pool_statistics()
         self.assertEqual(4, data["requests_waiting"])
         self.assertEqual(8, data["pool_size"])

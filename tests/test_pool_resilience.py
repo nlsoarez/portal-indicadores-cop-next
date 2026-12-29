@@ -28,6 +28,9 @@ class FakeConnection:
     def rollback(self):
         self.rolled_back += 1
 
+    def fetchone(self):
+        return {"ok": 1}
+
 
 class FakePool:
     def __init__(self, conn=None, *, fail=False):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -17,6 +18,24 @@ DATABASE_URL = (
 DB_PATH = Path(os.environ.get("COP_PORTAL_DB", "data/portal.db"))
 POSTGRES_APP_SCHEMA = "cop_portal"
 POSTGRES_POOL_MAX_SIZE = max(1, int(os.environ.get("DB_POOL_MAX_SIZE", "4")))
+POSTGRES_POOL_MIN_SIZE = min(
+    POSTGRES_POOL_MAX_SIZE, max(0, int(os.environ.get("DB_POOL_MIN_SIZE", "1")))
+)
+POSTGRES_POOL_WAIT_SECONDS = max(
+    3.0, float(os.environ.get("DB_POOL_WAIT_SECONDS", "15"))
+)
+logger = logging.getLogger("cop.portal.database")
+
+
+class DatabaseUnavailableError(RuntimeError):
+    """Database outage or exhausted pool; never reveal connection strings."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Banco de dados temporariamente indisponível. "
+            "A operação não foi concluída; tente novamente após restabelecer o serviço."
+        )
+
 
 
 SQLITE_SCHEMA = """
@@ -270,6 +289,8 @@ def persistence_diagnostics() -> dict[str, str | bool]:
         "vercel_env": os.environ.get("VERCEL_ENV", ""),
         "commit": os.environ.get("VERCEL_GIT_COMMIT_SHA", "")[:12],
         "pool_max_size": POSTGRES_POOL_MAX_SIZE if using_postgres() else 0,
+        "pool_min_size": POSTGRES_POOL_MIN_SIZE if using_postgres() else 0,
+        "pool_wait_seconds": POSTGRES_POOL_WAIT_SECONDS if using_postgres() else 0,
     }
 
 
@@ -282,6 +303,7 @@ class ConnectionAdapter:
         self.raw = raw
         self.backend = backend
         self._release = release
+        self._closed = False
 
     def execute(self, sql: str, params: Iterable[Any] | None = None):
         values = tuple(params or ())
@@ -310,12 +332,20 @@ class ConnectionAdapter:
         self.raw.rollback()
 
     def close(self) -> None:
-        if self._release is not None:
+        # A pooled session must be returned exactly once. Double release
+        # corrupts pool accounting and can cause intermittent PoolTimeout.
+        if self._closed:
+            return
+        self._closed = True
+        release = self._release
+        self._release = None
+        if release is not None:
             try:
                 self.raw.rollback()
             except Exception:
+                # psycopg_pool detects broken sessions when putconn() runs.
                 pass
-            self._release(self.raw)
+            release(self.raw)
             return
         self.raw.close()
 
@@ -336,11 +366,12 @@ def _postgres_pool():
 
     pool = ConnectionPool(
         conninfo=DATABASE_URL,
-        min_size=0,
+        min_size=POSTGRES_POOL_MIN_SIZE,
         max_size=POSTGRES_POOL_MAX_SIZE,
-        timeout=10,
-        max_idle=60,
+        timeout=POSTGRES_POOL_WAIT_SECONDS,
+        max_idle=120,
         max_lifetime=1800,
+        check=ConnectionPool.check_connection,
         kwargs={
             "row_factory": dict_row,
             "prepare_threshold": None,
@@ -353,20 +384,67 @@ def _postgres_pool():
     return pool
 
 
+def pool_statistics() -> dict[str, int]:
+    """Snapshot of local pool use, never passwords or database URL."""
+    if not using_postgres():
+        return {}
+    try:
+        raw = _postgres_pool().get_stats()
+        allowed = (
+            "pool_min", "pool_max", "pool_size", "pool_available",
+            "requests_num", "requests_queued", "requests_waiting",
+            "requests_wait_ms", "requests_errors", "connections_num",
+            "connections_errors", "connections_lost", "returns_bad",
+        )
+        return {key: int(raw[key]) for key in allowed if key in raw}
+    except Exception:
+        return {}
+
+
+def _report_connection_failure(stage: str, exc: Exception) -> None:
+    # The exception may contain a full connection string in other drivers;
+    # don't include its text in logs or in the user-visible error.
+    logger.error(
+        "PostgreSQL unavailable at %s (error_class=%s, pool=%s)",
+        stage, type(exc).__name__, pool_statistics(),
+    )
+
+
 def connect() -> ConnectionAdapter:
     if using_postgres():
-        pool = _postgres_pool()
-        raw = pool.getconn()
+        from psycopg import InterfaceError, OperationalError
+        from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
+
         try:
-            # SET LOCAL vale somente para a transação atual e é seguro com
-            # Supavisor em transaction mode (porta 6543).
+            pool = _postgres_pool()
+            raw = pool.getconn()
+        except (PoolTimeout, PoolClosed, TooManyRequests,
+                OperationalError, InterfaceError) as exc:
+            _report_connection_failure("checkout", exc)
+            raise DatabaseUnavailableError() from exc
+
+        try:
+            # SET LOCAL applies only to this transaction; safe with Supavisor
+            # transaction pooling (port 6543). Rollback resets it at release.
             raw.execute("SET LOCAL search_path TO cop_portal, public")
-        except Exception:
+        except (OperationalError, InterfaceError) as exc:
             try:
                 raw.rollback()
+            except Exception:
+                pass
+            finally:
+                pool.putconn(raw)
+            _report_connection_failure("initialization", exc)
+            raise DatabaseUnavailableError() from exc
+        except BaseException:
+            try:
+                raw.rollback()
+            except Exception:
+                pass
             finally:
                 pool.putconn(raw)
             raise
+
         return ConnectionAdapter(raw, "postgresql", release=pool.putconn)
 
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -381,6 +459,13 @@ def connection():
     conn = connect()
     try:
         yield conn
+    except Exception as exc:
+        if using_postgres():
+            from psycopg import InterfaceError, OperationalError
+            if isinstance(exc, (OperationalError, InterfaceError)):
+                _report_connection_failure("query", exc)
+                raise DatabaseUnavailableError() from exc
+        raise
     finally:
         conn.close()
 
@@ -391,11 +476,29 @@ def transaction():
     try:
         yield conn
         conn.commit()
-    except Exception:
-        conn.rollback()
+    except BaseException as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        if using_postgres():
+            from psycopg import InterfaceError, OperationalError
+            if isinstance(exc, (OperationalError, InterfaceError)):
+                _report_connection_failure("transaction", exc)
+                raise DatabaseUnavailableError() from exc
         raise
     finally:
         conn.close()
+
+
+def database_health_check() -> dict[str, str]:
+    """Non-mutating readiness check. Passwords and DSNs never leave process."""
+    try:
+        with connection() as conn:
+            conn.execute("SELECT 1").fetchone()
+    except Exception:
+        return {"status": "unavailable", "backend": database_backend()}
+    return {"status": "online", "backend": database_backend()}
 
 
 def insert_returning_id(conn: ConnectionAdapter, sql: str, params: Iterable[Any]) -> int:

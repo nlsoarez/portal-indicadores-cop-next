@@ -7,7 +7,10 @@ import streamlit as st
 from src.application.access_service import AccessService
 from src.application.auth_service import AuthService
 from src.config.seed import seed_foundation
-from src.infrastructure.database import database_is_persistent, initialize_database, persistence_diagnostics
+from src.infrastructure.database import (
+    DatabaseUnavailableError,
+    database_is_persistent, initialize_database, persistence_diagnostics,
+)
 from src.infrastructure.repositories import SegmentRepository
 from src.ui.admin.shell import AdminShell
 from src.ui.analyst.shell import AnalystShell
@@ -138,30 +141,52 @@ def _change_password(user_id: int) -> None:
         st.rerun()
 
 
+def _show_database_unavailable() -> None:
+    st.error(
+        "O banco de dados do portal está indisponível. "
+        "Nenhuma informação foi alterada. O acesso será liberado "
+        "quando o serviço PostgreSQL estiver online."
+    )
+    st.caption(
+        "Se o erro persistir, o administrador deve verificar se o "
+        "projeto Supabase está ativo e consultar os indicadores do pool."
+    )
+    if st.button("Verificar novamente", key="cop_db_retry"):
+        st.rerun()
+
+
 def run() -> None:
     st.set_page_config(page_title="Portal de Indicadores COP", page_icon="📊", layout="wide")
     inject_global_style()
-    _bootstrap()
+    try:
+        _bootstrap()
+    except DatabaseUnavailableError:
+        _show_database_unavailable()
+        return
 
     user_id = st.session_state.get("user_id")
-    if not user_id:
-        _login()
-        return
-    if st.session_state.get("must_change_password"):
-        _change_password(int(user_id))
-        return
+    try:
+        if not user_id:
+            _login()
+            return
+        if st.session_state.get("must_change_password"):
+            _change_password(int(user_id))
+            return
 
-    ctx, segments = _access_snapshot(int(user_id))
-    if not segments:
-        st.error("Seu usuário não possui segmento autorizado.")
-        return
+        ctx, segments = _access_snapshot(int(user_id))
+        if not segments:
+            st.error("Seu usuário não possui segmento autorizado.")
+            return
 
-    if ctx.is_admin:
-        AdminShell().render(ctx, segments)
-    elif ctx.is_subadmin:
-        SubadminShell().render(ctx, segments)
-    else:
-        AnalystShell().render(ctx, segments)
+        if ctx.is_admin:
+            AdminShell().render(ctx, segments)
+        elif ctx.is_subadmin:
+            SubadminShell().render(ctx, segments)
+        else:
+            AnalystShell().render(ctx, segments)
+    except DatabaseUnavailableError:
+        _show_database_unavailable()
+        return
 
     with st.sidebar:
         st.divider()
